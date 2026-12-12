@@ -341,3 +341,86 @@ def test_rep_index_mismatch_and_rest_markers_reported(a):
     r = a.extract_intervals(U, S, 100)
     assert any("rep_index 5" in w for w in r["warnings"])
     assert any("Rest markers are not used" in w for w in r["warnings"])
+
+
+# ------------------------------------------------------- device-provided splits
+def _dev_splits():
+    return [{"start_m": i * 100, "end_m": (i + 1) * 100, "time_s": 25 + i, "avg_hr_bpm": 150 + i} for i in range(4)]
+
+
+def _with_splits(splits=None):
+    a = SessionDataAnalyzer()
+    r = a.ingest_samples(U, S, steady(speed=4.0, distance=400), splits=_dev_splits() if splits is None else splits)
+    assert r["status"] == "success"
+    return a
+
+
+def test_describe_reports_provided_splits():
+    info = _with_splits().describe_session_data(U, S)["info"]["provided_splits"]
+    assert info == {"present": True, "count": 4, "lengths_m": {"100": 4}}
+
+
+def test_describe_reports_no_provided_splits():
+    a = SessionDataAnalyzer()
+    a.ingest_samples(U, S, steady())
+    assert a.describe_session_data(U, S)["info"]["provided_splits"]["present"] is False
+
+
+def test_provided_splits_used_instead_of_computed():
+    r = _with_splits().split_by_distance(U, S, 100)
+    assert r["source"] == "provided"
+    # computed from the steady 4 m/s samples would be 25.0 for every split
+    assert [s["time_s"] for s in r["segments"]] == [25, 26, 27, 28]
+    assert r["segments"][2]["avg_hr_bpm"] == 152
+    assert any("not recomputed" in w for w in r["warnings"])
+
+
+def test_source_computed_ignores_provided_splits():
+    r = _with_splits().split_by_distance(U, S, 100, source="computed")
+    assert r["source"] == "computed"
+    assert [s["time_s"] for s in r["segments"]] == [25.0] * 4
+
+
+def test_falls_back_to_computed_when_length_does_not_match():
+    r = _with_splits().split_by_distance(U, S, 200)
+    assert r["source"] == "computed"
+    assert any("Device splits exist" in w for w in r["warnings"])
+
+
+def test_source_provided_without_splits_is_error():
+    a = SessionDataAnalyzer()
+    a.ingest_samples(U, S, steady())
+    assert a.split_by_distance(U, S, 100, source="provided")["status"] == "error"
+
+
+def test_provided_splits_respect_range_and_report_missing():
+    r = _with_splits().split_by_distance(U, S, 100, start_m=100, end_m=400)
+    assert [s["start_m"] for s in r["segments"]] == [100, 200, 300]
+    r2 = _with_splits(_dev_splits()[:2]).split_by_distance(U, S, 100)
+    assert len(r2["segments"]) == 2
+    assert any("Only 2 of 4" in w for w in r2["warnings"])
+
+
+@pytest.mark.parametrize("bad", [
+    [{"start_m": 0, "end_m": 100}],
+    [{"start_m": 100, "end_m": 100, "time_s": 20}],
+    [{"start_m": 0, "end_m": 100, "time_s": 0}],
+    [{"start_m": 0, "end_m": 100, "time_s": 20}, {"start_m": 50, "end_m": 150, "time_s": 20}],
+])
+def test_invalid_provided_splits_rejected(bad):
+    a = SessionDataAnalyzer()
+    assert a.ingest_samples(U, S, steady(), splits=bad)["status"] == "error"
+    assert a.describe_session_data(U, S)["status"] == "error"
+
+
+def test_agent_tool_passes_splits_and_source():
+    from agents import data_analyst as da
+    da.session_data_analyzer = SessionDataAnalyzer()
+    try:
+        da.import_session_samples(U, "x", steady(), splits=_dev_splits())
+        assert da.get_distance_splits(U, "x")["source"] == "provided"
+        assert da.get_distance_splits(U, "x", source="computed")["source"] == "computed"
+        assert "provided" in da.DATA_ANALYST_INSTRUCTION
+    finally:
+        from tools.analytics_tools import session_data_analyzer as orig
+        da.session_data_analyzer = orig

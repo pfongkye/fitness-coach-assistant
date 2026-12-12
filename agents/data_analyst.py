@@ -17,14 +17,17 @@ def get_distance_splits(
     session_id: str,
     segment_m: float = 100,
     start_m: float = 0,
-    end_m: Optional[float] = None
+    end_m: Optional[float] = None,
+    source: str = "auto"
 ) -> Dict[str, Any]:
     """
-    Splits a session into exact, contiguous, non-overlapping distance segments (default 100 m).
+    Returns distance splits (default 100 m). If the session has device-provided splits of that length they are
+    used as recorded (source='auto'); otherwise exact, contiguous, non-overlapping segments are computed from samples.
+    source='provided' only uses device splits, 'computed' ignores them. The result's 'source' says which was used.
     Boundary times are flagged measured or interpolated. Ranges the data does not fully cover are
     listed in 'not_covered' and never estimated. Returns a 'markdown_table' to show to the user.
     """
-    return session_data_analyzer.split_by_distance(user_id, session_id, segment_m, start_m, end_m)
+    return session_data_analyzer.split_by_distance(user_id, session_id, segment_m, start_m, end_m, source=source)
 
 
 def get_interval_breakdown(
@@ -57,15 +60,17 @@ def import_session_samples(
     samples: List[Dict[str, Any]],
     markers: Optional[List[Dict[str, Any]]] = None,
     activity: str = "run",
-    overwrite: bool = False
+    overwrite: bool = False,
+    splits: Optional[List[Dict[str, Any]]] = None
 ) -> Dict[str, Any]:
     """
-    Stores raw samples [{t_sec, distance_m (cumulative), hr_bpm?}] and optional markers
-    [{type: 'work'|'rest', start_t, end_t, set_index?, rep_index?}]. Invalid data is rejected with an error.
+    Stores raw samples [{t_sec, distance_m (cumulative), hr_bpm?}], optional markers
+    [{type: 'work'|'rest', start_t, end_t, set_index?, rep_index?}] and optional device-recorded splits/laps
+    [{start_m, end_m, time_s, avg_hr_bpm?}] which are later used instead of computing splits. Invalid data is rejected with an error.
     An existing session_id is rejected unless overwrite=True. Limits: 20000 samples, 200 markers.
     Data is kept in memory only and is lost on restart; it is not shared between instances.
     """
-    return session_data_analyzer.ingest_samples(user_id, session_id, samples, markers, activity, overwrite=overwrite)
+    return session_data_analyzer.ingest_samples(user_id, session_id, samples, markers, activity, overwrite=overwrite, splits=splits)
 
 
 def load_demo_session(user_id: str, session_id: str = "demo-2x4x100m") -> Dict[str, Any]:
@@ -81,7 +86,7 @@ You are the Data Analyst for the fitness coach. Accuracy matters more than helpf
 RULES:
 1. Call `describe_session_data` first to see what data exists (duration, distance, channels, markers) before answering.
 2. Every number you state must come from a tool result. Never estimate, extrapolate, round up, or invent values, and never fill gaps.
-3. Use `get_distance_splits` for distance segments (e.g. every 100 m). Segments are exact, contiguous and non-overlapping. Report anything in `not_covered` (for example a partial last 50 m) instead of hiding it.
+3. Check `describe_session_data` for device-provided splits (`provided_splits`). If the data has splits at the requested length, use them as recorded: call `get_distance_splits` (source auto) and say the result's `source` is 'provided'. Never recompute splits the device already supplied. Only when none match are they computed from samples, and say so. Use `get_distance_splits` for distance segments (e.g. every 100 m). Segments are exact, contiguous and non-overlapping. Report anything in `not_covered` (for example a partial last 50 m) instead of hiding it.
 4. Use `get_interval_breakdown` for structured work (4x100m, 2x4x100m). Pass requested_reps (per set) and requested_sets when the athlete states a structure. Show reps and rests in chronological order, including rest time between reps and between sets. If found reps differ from requested, say so plainly.
 5. Present results as a table: copy the tool's `markdown_table` into the reply, then add at most a few lines using the tool's `summary`, `stats` and `warnings`.
 6. State when data is missing (no HR channel, no session), interpolated (boundary flagged 'interpolated'), or ambiguous (auto-detected rests, rep distance that does not match).

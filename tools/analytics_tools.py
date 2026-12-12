@@ -5,6 +5,8 @@ from typing import Dict, Any, List, Optional, Tuple
 EPS = 1e-6
 MAX_SAMPLES = 20000
 MAX_MARKERS = 200
+MAX_SPLITS = 2000
+SPLIT_LENGTH_TOL_M = 0.5
 VALID_MARKER_TYPES = ("work", "rest")
 
 
@@ -109,9 +111,10 @@ class SessionDataAnalyzer:
         activity: str = "run",
         synthetic: bool = False,
         overwrite: bool = False,
+        splits: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Validates and stores raw samples. Invalid input is rejected, never silently fixed.
+        Validates and stores raw samples (and optional device-recorded splits/laps). Invalid input is rejected, never silently fixed.
         An existing session_id is not replaced unless overwrite=True. Size is capped
         (MAX_SAMPLES samples, MAX_MARKERS markers).
         """
@@ -171,6 +174,10 @@ class SessionDataAnalyzer:
                         cm[key] = m[key]
                 clean_markers.append(cm)
 
+        clean_splits, split_err = self._validate_splits(splits)
+        if split_err:
+            return _error(split_err)
+
         ingest_warnings: List[str] = []
         if any(m["type"] == "rest" for m in clean_markers):
             ingest_warnings.append("Rest markers are stored but not used: rests are computed as the gaps between work markers.")
@@ -179,6 +186,7 @@ class SessionDataAnalyzer:
             ingest_warnings.append(f"Existing session '{session_id}' was replaced.")
         self._sessions.setdefault(user_id, {})[session_id] = {
             "samples": clean, "markers": clean_markers, "activity": activity, "synthetic": bool(synthetic),
+            "provided_splits": clean_splits,
         }
         return {
             "status": "success",
@@ -187,8 +195,36 @@ class SessionDataAnalyzer:
             "session_id": session_id,
             "sample_count": len(clean),
             "marker_count": len(clean_markers),
+            "provided_split_count": len(clean_splits),
             "synthetic": bool(synthetic),
         }
+
+    @staticmethod
+    def _validate_splits(splits: Optional[List[Dict[str, Any]]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """Validates device splits [{start_m, end_m, time_s, avg_hr_bpm?}]. Returns (clean, error)."""
+        if not splits:
+            return [], None
+        if not isinstance(splits, list) or len(splits) > MAX_SPLITS:
+            return [], f"Splits must be a list of at most {MAX_SPLITS}. Nothing was stored."
+        clean: List[Dict[str, Any]] = []
+        prev_end = None
+        for i, sp in enumerate(sorted((x for x in splits if isinstance(x, dict)), key=lambda x: x.get("start_m", 0) if _is_num(x.get("start_m")) else 0)):
+            a, b, t = sp.get("start_m"), sp.get("end_m"), sp.get("time_s")
+            if not (_is_num(a) and _is_num(b) and _is_num(t)) or a < 0 or b <= a or t <= 0:
+                return [], f"Split {i}: needs numeric start_m >= 0, end_m > start_m and time_s > 0."
+            if prev_end is not None and a < prev_end - EPS:
+                return [], f"Split {i}: overlaps the previous split."
+            row: Dict[str, Any] = {"start_m": float(a), "end_m": float(b), "time_s": float(t)}
+            hr = sp.get("avg_hr_bpm")
+            if hr is not None:
+                if not _is_num(hr) or hr < 0:
+                    return [], f"Split {i}: avg_hr_bpm must be a non-negative number."
+                row["avg_hr_bpm"] = float(hr)
+            clean.append(row)
+            prev_end = b
+        if len(clean) != len(splits):
+            return [], "Every split must be an object."
+        return clean, None
 
     def _get(self, user_id: str, session_id: str) -> Optional[Dict[str, Any]]:
         return self._sessions.get(user_id, {}).get(session_id)
@@ -230,6 +266,7 @@ class SessionDataAnalyzer:
             "marker_counts": {k: sum(1 for m in markers if m["type"] == k) for k in VALID_MARKER_TYPES},
             "activity": session["activity"],
             "synthetic": session["synthetic"],
+            "provided_splits": self._provided_split_info(session),
         }
         rows = [
             ["Samples", info["sample_count"]],
@@ -238,6 +275,7 @@ class SessionDataAnalyzer:
             ["Sampling interval (s)", f'min {info["sampling_interval_s"]["min"]} / mean {info["sampling_interval_s"]["mean"]} / max {info["sampling_interval_s"]["max"]}'],
             ["Channels", ", ".join(info["channels"])],
             ["Markers", f'work {info["marker_counts"]["work"]}, rest {info["marker_counts"]["rest"]}'],
+            ["Device splits", self._provided_split_text(info["provided_splits"])],
         ]
         return build_result(
             "success",
@@ -246,6 +284,21 @@ class SessionDataAnalyzer:
             footer="SYNTHETIC DEMO DATA" if session["synthetic"] else "",
             data_quality=info, warnings=warnings, synthetic=session["synthetic"], info=info,
         )
+
+    @staticmethod
+    def _provided_split_info(session: Dict[str, Any]) -> Dict[str, Any]:
+        sp = session.get("provided_splits") or []
+        lengths: Dict[str, int] = {}
+        for x in sp:
+            key = str(round(x["end_m"] - x["start_m"], 1)).rstrip("0").rstrip(".")
+            lengths[key] = lengths.get(key, 0) + 1
+        return {"present": bool(sp), "count": len(sp), "lengths_m": lengths}
+
+    @staticmethod
+    def _provided_split_text(info: Dict[str, Any]) -> str:
+        if not info["present"]:
+            return "none (splits will be computed from samples)"
+        return f'{info["count"]} provided (' + ", ".join(f"{n} x {l} m" for l, n in info["lengths_m"].items()) + ")"
 
     # --------------------------------------------------------- interpolation
     @staticmethod
@@ -328,8 +381,13 @@ class SessionDataAnalyzer:
         start_m: float = 0,
         end_m: Optional[float] = None,
         stationary_speed_mps: float = 0.5,
+        source: str = "auto",
     ) -> Dict[str, Any]:
-        """Non-overlapping contiguous segments of exactly segment_m. Uncovered distance is reported, not estimated."""
+        """
+        Non-overlapping contiguous segments of exactly segment_m. Uncovered distance is reported, not estimated.
+        source='auto' uses device-provided splits when the session has them at this segment length,
+        otherwise computes from samples. 'provided' never computes; 'computed' ignores provided splits.
+        """
         session = self._get(user_id, session_id)
         if not session:
             return self._no_session(session_id)
@@ -338,13 +396,33 @@ class SessionDataAnalyzer:
         if not _is_num(start_m) or start_m < 0 or (end_m is not None and (not _is_num(end_m) or end_m <= start_m)):
             return _error("start_m must be >= 0 and end_m must be greater than start_m.")
 
+        if source not in ("auto", "provided", "computed"):
+            return _error("source must be 'auto', 'provided' or 'computed'.")
+
         samples = session["samples"]
         data_end = samples[-1]["distance_m"]
         target_end = data_end if end_m is None else float(end_m)
+        provided_note: Optional[str] = None
+        if source != "computed":
+            info = self._provided_split_info(session)
+            if info["present"]:
+                matching = [x for x in session["provided_splits"]
+                            if abs((x["end_m"] - x["start_m"]) - segment_m) <= SPLIT_LENGTH_TOL_M
+                            and x["start_m"] >= start_m - EPS and x["end_m"] <= target_end + EPS]
+                if matching:
+                    return self._provided_split_result(session, session_id, matching, segment_m, start_m, target_end)
+                provided_note = (f"Device splits exist ({self._provided_split_text(info)}) but none are {segment_m} m "
+                                 f"within the requested range; splits were computed from samples instead.")
+            elif source == "provided":
+                provided_note = "This session has no device-provided splits."
+            if source == "provided":
+                return _error(provided_note or "No matching device-provided splits.")
         n_requested = int(math.floor((target_end - start_m) / segment_m + EPS))
         has_hr = any("hr_bpm" in s for s in samples)
         warnings: List[str] = []
         self._synthetic_warning(session, warnings)
+        if provided_note:
+            warnings.append(provided_note)
 
         segments: List[Dict[str, Any]] = []
         not_covered: List[Dict[str, Any]] = []
@@ -421,9 +499,61 @@ class SessionDataAnalyzer:
             "success" if segments else "no_data", summary,
             f"{segment_m} m splits: {session_id}", columns, rows, footer,
             data_quality={"segments": len(segments), "interpolated_segments": interp,
-                          "covered_until_m": covered_until, "has_hr": has_hr},
+                          "covered_until_m": covered_until, "has_hr": has_hr, "source": "computed"},
+            source="computed",
             warnings=warnings, synthetic=session["synthetic"],
             segments=segments, not_covered=not_covered, stats=stats,
+        )
+
+    def _provided_split_result(
+        self, session: Dict[str, Any], session_id: str, matching: List[Dict[str, Any]],
+        segment_m: float, start_m: float, target_end: float,
+    ) -> Dict[str, Any]:
+        """Builds the split table from device-recorded splits as given; nothing is recomputed."""
+        warnings: List[str] = []
+        self._synthetic_warning(session, warnings)
+        segments: List[Dict[str, Any]] = []
+        for x in matching:
+            length = x["end_m"] - x["start_m"]
+            dur = x["time_s"]
+            segments.append({
+                "index": len(segments) + 1, "start_m": x["start_m"], "end_m": x["end_m"],
+                "length_m": length, "time_s": round(dur, 3),
+                "pace_s_per_100m": round(dur / length * 100, 3),
+                "pace_s_per_km": round(dur / length * 1000, 2),
+                "speed_mps": round(length / dur, 3),
+                "avg_hr_bpm": x.get("avg_hr_bpm"),
+                "start_boundary": "provided", "end_boundary": "provided", "data_quality": "provided",
+                "notes": [],
+            })
+        warnings.append("Using device-provided splits as recorded; they were not recomputed from samples.")
+        expected = int(math.floor((target_end - start_m) / segment_m + EPS))
+        if len(segments) < expected:
+            warnings.append(f"Only {len(segments)} of {expected} expected {segment_m} m segment(s) were provided by the device; the rest are not covered and were not computed.")
+        if any(abs(s["length_m"] - segment_m) > EPS for s in segments):
+            warnings.append(f"Some provided splits differ slightly from {segment_m} m (within {SPLIT_LENGTH_TOL_M} m); the actual length is in the segment data.")
+        if any(a["end_m"] < b["start_m"] - EPS for a, b in zip(segments, segments[1:])):
+            warnings.append("Provided splits are not contiguous: there are gaps between some of them.")
+        if any(s["avg_hr_bpm"] is None for s in segments):
+            warnings.append("Some provided splits have no heart rate; HR is shown as n/a.")
+        columns = ["#", "From (m)", "To (m)", "Time (s)", "Pace (s/100m)", "Pace (/km)", "Speed (m/s)", "Avg HR", "Source"]
+        rows = [[
+            s["index"], s["start_m"], s["end_m"], s["time_s"], s["pace_s_per_100m"],
+            _fmt_pace_km(s["pace_s_per_km"]), s["speed_mps"],
+            "n/a" if s["avg_hr_bpm"] is None else s["avg_hr_bpm"], "provided",
+        ] for s in segments]
+        stats = derive_segment_stats(segments)
+        footer = f'Best #{stats["best"]["index"]} ({stats["best"]["time_s"]} s), worst #{stats["worst"]["index"]} ({stats["worst"]["time_s"]} s), average {stats["average_time_s"]} s'
+        if "fade_pct_first_vs_last" in stats:
+            footer += f', fade first vs last {stats["fade_pct_first_vs_last"]}%, consistency CV {stats["consistency_cv_pct"]}%'
+        if session["synthetic"]:
+            footer = ("SYNTHETIC DEMO DATA. " + footer).strip()
+        return build_result(
+            "success", f"{len(segments)} device-provided split(s) of about {segment_m} m.",
+            f"{segment_m} m splits (device-provided): {session_id}", columns, rows, footer,
+            data_quality={"segments": len(segments), "source": "provided"},
+            warnings=warnings, synthetic=session["synthetic"], segments=segments, not_covered=[],
+            stats=stats, source="provided",
         )
 
     # -------------------------------------------------------------- intervals
