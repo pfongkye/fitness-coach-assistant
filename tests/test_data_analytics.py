@@ -226,3 +226,118 @@ def test_agent_wiring():
                      "import_session_samples", "load_demo_session"}
     assert "never guess" in DATA_ANALYST_INSTRUCTION.lower() or "Never estimate" in DATA_ANALYST_INSTRUCTION
     assert data_analyst_agent in root_agent.sub_agents
+
+
+# ---- review fixes ----
+
+def _walk_recovery_samples(reps=4, rep_s=20, rest_s=30, rep_m=100, walk_mps=1.2):
+    samples, t, d = [{"t_sec": 0.0, "distance_m": 0.0}], 0.0, 0.0
+    for r in range(reps):
+        for _ in range(rep_s):
+            t += 1
+            d += rep_m / rep_s
+            samples.append({"t_sec": t, "distance_m": d})
+        if r < reps - 1:
+            for _ in range(rest_s):
+                t += 1
+                d += walk_mps
+                samples.append({"t_sec": t, "distance_m": d})
+    return samples
+
+
+def test_104m_rep_is_not_presented_as_100m(a):
+    samples = [{"t_sec": float(i), "distance_m": 5.2 * i} for i in range(21)]  # 104 m in 20 s
+    a.ingest_samples(U, S, samples)
+    r = a.extract_intervals(U, S, 100)
+    assert r["intervals"][0]["matches_rep_distance"] is False
+    assert any("not a 100 m rep" in w for w in r["warnings"])
+
+
+def test_rep_within_1m_matches(a):
+    samples = [{"t_sec": float(i), "distance_m": 5.04 * i} for i in range(21)]  # 100.8 m
+    a.ingest_samples(U, S, samples)
+    assert a.extract_intervals(U, S, 100)["intervals"][0]["matches_rep_distance"] is True
+
+
+def test_walking_recovery_merges_by_default_with_hint(a):
+    a.ingest_samples(U, S, _walk_recovery_samples())
+    r = a.extract_intervals(U, S, 100, requested_reps=4, requested_sets=1)
+    assert len([i for i in r["intervals"] if i["kind"] == "work"]) == 1
+    assert any("stationary_speed_mps" in w for w in r["warnings"])
+    assert any("MISMATCH" in w for w in r["warnings"])
+
+
+def test_walking_recovery_detected_with_higher_speed_threshold(a):
+    a.ingest_samples(U, S, _walk_recovery_samples())
+    r = a.extract_intervals(U, S, 100, requested_reps=4, requested_sets=1, stationary_speed_mps=2.0)
+    work = [i for i in r["intervals"] if i["kind"] == "work"]
+    assert len(work) == 4 and all(w["distance_m"] == 100 for w in work)
+    assert [i["time_s"] for i in r["intervals"] if i["kind"] == "rest"] == [30] * 3
+    assert not any("MISMATCH" in w for w in r["warnings"])
+
+
+def test_agent_wrapper_exposes_rest_speed():
+    from agents.data_analyst import get_interval_breakdown
+    import inspect
+    assert {"rest_speed_mps", "min_rest_s"} <= set(inspect.signature(get_interval_breakdown).parameters)
+
+
+def test_interval_boundaries_flagged_measured_and_interpolated(a):
+    samples, marks = interval_samples(reps_per_set=2, sets=1)
+    a.ingest_samples(U, S, samples, marks)
+    r = a.extract_intervals(U, S, 100)
+    assert all(i["data_quality"] == "measured" for i in r["intervals"] if i["kind"] == "work")
+    assert r["ui"]["columns"][-1] == "Boundaries"
+    assert all(len(row) == len(r["ui"]["columns"]) for row in r["ui"]["rows"])
+    a.ingest_samples(U, "i", samples, [{"type": "work", "start_t": 0.5, "end_t": 20.5}])
+    r2 = a.extract_intervals(U, "i", 100)
+    w = r2["intervals"][0]
+    assert w["start_boundary"] == "interpolated" and w["end_boundary"] == "interpolated"
+    assert any("interpolated" in x for x in r2["warnings"])
+    assert r2["ui"]["rows"][0][-1] == "interpolated"
+
+
+def test_overwrite_rejected_unless_requested(a):
+    a.ingest_samples(U, S, steady())
+    r = a.ingest_samples(U, S, steady(distance=800))
+    assert r["status"] == "error" and "already exists" in r["summary"]
+    assert a.describe_session_data(U, S)["info"]["total_distance_m"] == 400
+    r = a.ingest_samples(U, S, steady(distance=800), overwrite=True)
+    assert r["status"] == "success" and r["replaced"] is True and r["warnings"]
+    assert a.describe_session_data(U, S)["info"]["total_distance_m"] == 800
+
+
+def test_demo_does_not_overwrite_real_session(a):
+    sid = "demo-2x4x100m"
+    a.ingest_samples(U, sid, steady())
+    assert a.load_demo_session(U, sid)["status"] == "error"
+    assert a.describe_session_data(U, sid)["synthetic"] is False
+
+
+def test_size_caps(a):
+    from tools import analytics_tools as at
+    big = [{"t_sec": float(i), "distance_m": float(i)} for i in range(at.MAX_SAMPLES + 1)]
+    r = a.ingest_samples(U, S, big)
+    assert r["status"] == "error" and "Too many samples" in r["summary"]
+    marks = [{"type": "work", "start_t": i, "end_t": i + 0.5} for i in range(at.MAX_MARKERS + 1)]
+    assert a.ingest_samples(U, S, steady(), marks)["status"] == "error"
+    assert a.describe_session_data(U, S)["status"] == "error"
+
+
+def test_partial_set_index_warns(a):
+    samples, marks = interval_samples(reps_per_set=2, sets=1)
+    del marks[1]["set_index"]
+    a.ingest_samples(U, S, samples, marks)
+    r = a.extract_intervals(U, S, 100)
+    assert any("set_index" in w for w in r["warnings"])
+
+
+def test_rep_index_mismatch_and_rest_markers_reported(a):
+    samples, marks = interval_samples(reps_per_set=2, sets=1)
+    marks[1]["rep_index"] = 5
+    marks.append({"type": "rest", "start_t": 20, "end_t": 80})
+    ing = a.ingest_samples(U, S, samples, marks)
+    assert any("Rest markers" in w for w in ing["warnings"])
+    r = a.extract_intervals(U, S, 100)
+    assert any("rep_index 5" in w for w in r["warnings"])
+    assert any("Rest markers are not used" in w for w in r["warnings"])

@@ -3,6 +3,8 @@ import statistics
 from typing import Dict, Any, List, Optional, Tuple
 
 EPS = 1e-6
+MAX_SAMPLES = 20000
+MAX_MARKERS = 200
 VALID_MARKER_TYPES = ("work", "rest")
 
 
@@ -88,6 +90,10 @@ class SessionDataAnalyzer:
     Dissects raw time-series session data (cumulative distance vs time) into exact
     distance splits and interval structures. Never estimates missing data: anything
     not covered by samples is reported as not covered, and interpolation is flagged.
+
+    LIMITATION: sessions are held in process memory only. They are lost on restart and are not shared
+    between instances (e.g. several Cloud Run instances). Data enters only through ingest_samples; there is
+    no link to the stored workout history.
     """
 
     def __init__(self):
@@ -102,10 +108,21 @@ class SessionDataAnalyzer:
         markers: Optional[List[Dict[str, Any]]] = None,
         activity: str = "run",
         synthetic: bool = False,
+        overwrite: bool = False,
     ) -> Dict[str, Any]:
-        """Validates and stores raw samples. Invalid input is rejected, never silently fixed."""
+        """
+        Validates and stores raw samples. Invalid input is rejected, never silently fixed.
+        An existing session_id is not replaced unless overwrite=True. Size is capped
+        (MAX_SAMPLES samples, MAX_MARKERS markers).
+        """
         if not isinstance(samples, list) or len(samples) < 2:
             return _error("At least 2 samples are required.")
+        if len(samples) > MAX_SAMPLES:
+            return _error(f"Too many samples ({len(samples)}); the limit is {MAX_SAMPLES}. Nothing was stored.")
+        if markers and (not isinstance(markers, list) or len(markers) > MAX_MARKERS):
+            return _error(f"Markers must be a list of at most {MAX_MARKERS}. Nothing was stored.")
+        if self._get(user_id, session_id) and not overwrite:
+            return _error(f"Session '{session_id}' already exists and was not replaced. Use a new session_id or pass overwrite=True.")
         clean: List[Dict[str, Any]] = []
         prev_t = prev_d = None
         for i, s in enumerate(samples):
@@ -154,11 +171,19 @@ class SessionDataAnalyzer:
                         cm[key] = m[key]
                 clean_markers.append(cm)
 
+        ingest_warnings: List[str] = []
+        if any(m["type"] == "rest" for m in clean_markers):
+            ingest_warnings.append("Rest markers are stored but not used: rests are computed as the gaps between work markers.")
+        replaced = self._get(user_id, session_id) is not None
+        if replaced:
+            ingest_warnings.append(f"Existing session '{session_id}' was replaced.")
         self._sessions.setdefault(user_id, {})[session_id] = {
             "samples": clean, "markers": clean_markers, "activity": activity, "synthetic": bool(synthetic),
         }
         return {
             "status": "success",
+            "replaced": replaced,
+            "warnings": ingest_warnings,
             "session_id": session_id,
             "sample_count": len(clean),
             "marker_count": len(clean_markers),
@@ -242,14 +267,23 @@ class SessionDataAnalyzer:
         return None
 
     @staticmethod
-    def _distance_at_time(samples: List[Dict[str, Any]], t: float) -> Optional[float]:
+    def _distance_at_time_q(samples: List[Dict[str, Any]], t: float) -> Optional[Tuple[float, bool]]:
+        """Distance at time t and whether t coincides with a sample (measured) or was interpolated."""
         if t < samples[0]["t_sec"] - EPS or t > samples[-1]["t_sec"] + EPS:
             return None
+        for s in samples:
+            if abs(s["t_sec"] - t) <= EPS:
+                return s["distance_m"], True
         for a, b in zip(samples, samples[1:]):
-            if a["t_sec"] - EPS <= t <= b["t_sec"] + EPS:
+            if a["t_sec"] < t < b["t_sec"]:
                 frac = (t - a["t_sec"]) / (b["t_sec"] - a["t_sec"])
-                return a["distance_m"] + min(max(frac, 0.0), 1.0) * (b["distance_m"] - a["distance_m"])
+                return a["distance_m"] + frac * (b["distance_m"] - a["distance_m"]), False
         return None
+
+    @staticmethod
+    def _distance_at_time(samples: List[Dict[str, Any]], t: float) -> Optional[float]:
+        r = SessionDataAnalyzer._distance_at_time_q(samples, t)
+        return None if r is None else r[0]
 
     @staticmethod
     def _avg_channel(samples: List[Dict[str, Any]], channel: str, t0: float, t1: float) -> Optional[float]:
@@ -403,12 +437,14 @@ class SessionDataAnalyzer:
         stationary_speed_mps: float = 0.5,
         min_rest_s: float = 3.0,
         set_rest_min_s: float = 120.0,
-        distance_tolerance_pct: float = 5.0,
+        distance_tolerance_m: float = 1.0,
     ) -> Dict[str, Any]:
         """
         Work/rest structure in chronological order. Uses explicit markers when present, otherwise detects
         rests as spans with speed < stationary_speed_mps lasting >= min_rest_s. Rests of at least
         set_rest_min_s are treated as between-set rests (only when markers carry no set_index).
+        A rep counts as rep_distance_m only within +/- distance_tolerance_m (default 1 m); anything else is warned.
+        For a walking or jogging recovery, set stationary_speed_mps above the recovery speed and below rep speed.
         requested_reps is reps per set (e.g. 4 for 2x4x100m); requested_sets defaults to 1 when only reps are given.
         """
         session = self._get(user_id, session_id)
@@ -422,10 +458,13 @@ class SessionDataAnalyzer:
 
         if session["markers"]:
             source = "markers"
-            works = [(m["start_t"], m["end_t"], m.get("set_index")) for m in session["markers"] if m["type"] == "work"]
+            works = [(m["start_t"], m["end_t"], m.get("set_index"), m.get("rep_index"))
+                     for m in session["markers"] if m["type"] == "work"]
+            if any(m["type"] == "rest" for m in session["markers"]):
+                warnings.append("Rest markers are not used: rests are computed as the gaps between work markers.")
         else:
             source = "auto-detected"
-            works = [(a, b, None) for a, b in self._detect_work_spans(samples, stationary_speed_mps, min_rest_s)]
+            works = [(a, b, None, None) for a, b in self._detect_work_spans(samples, stationary_speed_mps, min_rest_s)]
             warnings.append(
                 f"No markers: rests auto-detected (speed < {stationary_speed_mps} m/s for >= {min_rest_s} s); "
                 f"rests >= {set_rest_min_s} s are treated as between-set rests."
@@ -439,6 +478,9 @@ class SessionDataAnalyzer:
 
         # group into sets
         explicit_sets = all(w[2] is not None for w in works)
+        if not explicit_sets and any(w[2] is not None for w in works):
+            warnings.append("Only some work markers carry set_index, so it was ignored and sets were grouped by rest length "
+                            f"(rests >= {set_rest_min_s} s start a new set). Give every marker a set_index to control sets.")
         set_ids: List[int] = []
         cur = 1
         for i, w in enumerate(works):
@@ -452,12 +494,15 @@ class SessionDataAnalyzer:
         rows_data: List[Dict[str, Any]] = []
         rep_in_set: Dict[int, int] = {}
         reps_per_set: Dict[int, int] = {}
-        for i, ((t0, t1, _), set_id) in enumerate(zip(works, set_ids)):
-            d0, d1 = self._distance_at_time(samples, t0), self._distance_at_time(samples, t1)
-            if d0 is None or d1 is None:
+        for i, ((t0, t1, _, marker_rep), set_id) in enumerate(zip(works, set_ids)):
+            q0, q1 = self._distance_at_time_q(samples, t0), self._distance_at_time_q(samples, t1)
+            if q0 is None or q1 is None:
                 return _error(f"Work interval {t0}-{t1} s is outside the sample range.")
+            (d0, m0), (d1, m1) = q0, q1
             rep = rep_in_set.get(set_id, 0) + 1
             rep_in_set[set_id] = rep
+            if marker_rep is not None and marker_rep != rep:
+                warnings.append(f"Set {set_id}: marker rep_index {marker_rep} differs from chronological rep {rep}; chronological order is shown.")
             reps_per_set[set_id] = rep
             dist, dur = d1 - d0, t1 - t0
             pace = dur / dist * 100 if dist > 0 else None
@@ -465,11 +510,15 @@ class SessionDataAnalyzer:
                 "kind": "work", "set": set_id, "rep": rep, "start_t": round(t0, 3), "end_t": round(t1, 3),
                 "distance_m": round(dist, 2), "time_s": round(dur, 3),
                 "pace_s_per_100m": None if pace is None else round(pace, 2),
-                "matches_rep_distance": abs(dist - rep_distance_m) <= rep_distance_m * distance_tolerance_pct / 100,
+                "matches_rep_distance": abs(dist - rep_distance_m) <= distance_tolerance_m + EPS,
+                "start_boundary": "measured" if m0 else "interpolated",
+                "end_boundary": "measured" if m1 else "interpolated",
+                "data_quality": "measured" if (m0 and m1) else "interpolated",
             }
             rows_data.append(work_row)
             if not work_row["matches_rep_distance"]:
-                warnings.append(f"Set {set_id} rep {rep}: covered {work_row['distance_m']} m, not {rep_distance_m} m.")
+                warnings.append(f"Set {set_id} rep {rep}: covered {work_row['distance_m']} m, not {rep_distance_m} m "
+                                f"(tolerance {distance_tolerance_m} m). It is not a {rep_distance_m:g} m rep.")
             if i + 1 < len(works):
                 rest_s = works[i + 1][0] - t1
                 if rest_s > EPS:
@@ -494,16 +543,23 @@ class SessionDataAnalyzer:
                 found_txt = f"{n_sets} set(s) with reps per set {[reps_per_set[k] for k in sorted(reps_per_set)]}"
                 warnings.append(f"MISMATCH: requested {expected_txt} but found {found_txt}. Showing what was found.")
 
-        columns = ["Set", "Rep", "Type", "Distance (m)", "Time (s)", "Pace (s/100m)", "Clock (s)"]
+        interp_reps = sum(1 for r in work_rows if r["data_quality"] == "interpolated")
+        if interp_reps:
+            warnings.append(f"{interp_reps} of {len(work_rows)} work rep(s) have start/end distance interpolated between samples.")
+        if source == "auto-detected" and any(not r["matches_rep_distance"] for r in work_rows):
+            warnings.append("Auto-detected reps do not match the rep distance. If the recovery is walking or jogging, "
+                            "raise stationary_speed_mps above the recovery speed (and below rep speed), or provide work markers.")
+
+        columns = ["Set", "Rep", "Type", "Distance (m)", "Time (s)", "Pace (s/100m)", "Clock (s)", "Boundaries"]
         label = {"work": "Work", "rest": "Rest", "set_rest": "Set rest"}
         rows: List[List[Any]] = []
         for r in rows_data:
             if r["kind"] == "work":
                 rows.append([r["set"], r["rep"], "Work", r["distance_m"], r["time_s"],
                              "n/a" if r["pace_s_per_100m"] is None else r["pace_s_per_100m"],
-                             f'{r["start_t"]}-{r["end_t"]}'])
+                             f'{r["start_t"]}-{r["end_t"]}', r["data_quality"]])
             else:
-                rows.append([r["set"], "-", label[r["kind"]], "-", r["time_s"], "-", f'{r["start_t"]}-{r["end_t"]}'])
+                rows.append([r["set"], "-", label[r["kind"]], "-", r["time_s"], "-", f'{r["start_t"]}-{r["end_t"]}', "-"])
 
         set_totals = []
         for sid in sorted(reps_per_set):
@@ -553,7 +609,7 @@ class SessionDataAnalyzer:
                 if (SessionDataAnalyzer._distance_at_time(samples, b) or 0) - (SessionDataAnalyzer._distance_at_time(samples, a) or 0) > EPS]
 
     # ------------------------------------------------------------------- demo
-    def load_demo_session(self, user_id: str, session_id: str = "demo-2x4x100m") -> Dict[str, Any]:
+    def load_demo_session(self, user_id: str, session_id: str = "demo-2x4x100m", overwrite: bool = False) -> Dict[str, Any]:
         """
         Loads a deterministic SYNTHETIC 2x4x100m session (1 Hz, no markers): 60 s rest between reps,
         180 s between sets. Always flagged synthetic. Only for explicit demo requests.
@@ -582,7 +638,7 @@ class SessionDataAnalyzer:
                     add(max(110, 165 - _ * 0.3))
         for s in samples:
             s["distance_m"] = round(s["distance_m"], 6)
-        result = self.ingest_samples(user_id, session_id, samples, None, "run", synthetic=True)
+        result = self.ingest_samples(user_id, session_id, samples, None, "run", synthetic=True, overwrite=overwrite)
         if result["status"] == "success":
             result["warning"] = "SYNTHETIC DEMO DATA: generated, not a real athlete session."
         return result

@@ -32,16 +32,22 @@ def get_interval_breakdown(
     session_id: str,
     rep_distance_m: float = 100,
     requested_reps: Optional[int] = None,
-    requested_sets: Optional[int] = None
+    requested_sets: Optional[int] = None,
+    rest_speed_mps: float = 0.5,
+    min_rest_s: float = 3.0
 ) -> Dict[str, Any]:
     """
     Reconstructs interval structure (e.g. 4x100m or 2x4x100m) in chronological order with rest rows
     between reps and between sets. requested_reps is reps per set; requested_sets is the number of sets.
     A mismatch between requested and found reps is reported as a warning, never forced.
+    Reps count as the rep distance only within 1 m. Without markers, rests are spans slower than rest_speed_mps
+    lasting at least min_rest_s. For a walking or jogging recovery, raise rest_speed_mps above the recovery
+    speed and below rep speed; otherwise reps merge into one row and a warning is returned.
     Returns a 'markdown_table' to show to the user.
     """
     return session_data_analyzer.extract_intervals(
-        user_id, session_id, rep_distance_m, requested_reps, requested_sets
+        user_id, session_id, rep_distance_m, requested_reps, requested_sets,
+        stationary_speed_mps=rest_speed_mps, min_rest_s=min_rest_s
     )
 
 
@@ -50,13 +56,16 @@ def import_session_samples(
     session_id: str,
     samples: List[Dict[str, Any]],
     markers: Optional[List[Dict[str, Any]]] = None,
-    activity: str = "run"
+    activity: str = "run",
+    overwrite: bool = False
 ) -> Dict[str, Any]:
     """
     Stores raw samples [{t_sec, distance_m (cumulative), hr_bpm?}] and optional markers
     [{type: 'work'|'rest', start_t, end_t, set_index?, rep_index?}]. Invalid data is rejected with an error.
+    An existing session_id is rejected unless overwrite=True. Limits: 20000 samples, 200 markers.
+    Data is kept in memory only and is lost on restart; it is not shared between instances.
     """
-    return session_data_analyzer.ingest_samples(user_id, session_id, samples, markers, activity)
+    return session_data_analyzer.ingest_samples(user_id, session_id, samples, markers, activity, overwrite=overwrite)
 
 
 def load_demo_session(user_id: str, session_id: str = "demo-2x4x100m") -> Dict[str, Any]:
@@ -78,7 +87,9 @@ RULES:
 6. State when data is missing (no HR channel, no session), interpolated (boundary flagged 'interpolated'), or ambiguous (auto-detected rests, rep distance that does not match).
 7. If the session or the distance structure is unknown or unclear, ask a clarifying question instead of assuming.
 8. Only call `load_demo_session` if the athlete explicitly asks for a demo. When any result is synthetic, say clearly that it is synthetic demo data.
-9. Use `import_session_samples` only with data the athlete supplied; if the tool rejects it, report the error and do not repair the data yourself.
+9. Use `import_session_samples` only with data the athlete supplied; if the tool rejects it, report the error and do not repair the data yourself. Never pass overwrite=True unless the athlete asked to replace that session.
+10. Interval rows show a Boundaries column (measured or interpolated). Do not call a rep "100 m" if the tool warns its distance differs; report the actual distance. If reps merge because of a walking recovery, retry with a higher rest_speed_mps or ask for work markers.
+11. Session data is stored in memory only. If a session is missing, say it may have been lost on restart and ask the athlete to supply it again.
 """
 
 data_analyst_agent = Agent(
