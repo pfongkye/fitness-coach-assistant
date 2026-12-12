@@ -14,6 +14,7 @@ An expert, multimodal AI fitness and CrossFit coach assistant built with the **G
    - **`MovementResearchAgent`**: Verified CrossFit movement mechanics (9 foundational movements, Olympic lifts, gymnastics), points of performance, common faults, scaling ladders, and verified YouTube video demo links.
    - **`NutritionFuelingAgent`**: ISSN sports nutrition calculator (BMR, METs workout burn, macro targets) and **post-workout recipe generator** (Quick Smoothies < 5 min & Whole-Food Power Meals 15-20 min) matching dietary styles (Paleo, Vegan, Omnivore, etc.).
    - **`GamificationAgent`**: Octalysis motivation engine managing XP, levels, PR tracking, weekly quests, and streak protection with **Monthly Streak Freeze Tokens**.
+   - **`DataAnalystAgent`**: Precise session data analysis: exact, non-overlapping 100 m splits (measured vs interpolated boundaries flagged), interval reconstruction (4x100m, 2x4x100m with rep and set rests) and rich table output. Uses device-provided splits/laps when the session has them at the requested length (otherwise computes from samples and says so). Never estimates missing data; synthetic demo data only on explicit request. **Limitation**: session data is held in process memory only (lost on restart, not shared between Cloud Run instances) and must be supplied as samples (max 20000 samples, 200 markers); it is not connected to the workout history.
 
 2. **100% Gemini Flash Tier**:
    - Standardized on **`gemini-3.6-flash`** for low latency, sub-second responses, and Google AI Studio Free Tier compatibility.
@@ -37,13 +38,15 @@ fitness-coach/
 │   ├── session_analyst.py        # Post-checkin, date history & trends
 │   ├── movement_research.py      # CrossFit movement standards & videos
 │   ├── dietitian.py              # Sports nutrition & post-workout recipes
-│   └── gamification.py           # XP, levels, streaks & PR badges
+│   ├── gamification.py           # XP, levels, streaks & PR badges
+│   └── data_analyst.py           # Exact 100m splits & interval/rest tables
 ├── tools/                        # Domain calculation & crypto engines
 │   ├── crypto_tools.py           # KMS envelope encryption & PII sanitization
 │   ├── readiness_tools.py        # Pre/Post-session check-in scoring matrices
 │   ├── periodization_tools.py    # 1RM estimator & dynamic workout scaler
 │   ├── nutrition_tools.py        # BMR, TDEE, METs & recipe engine
-│   └── history_tools.py          # Date-based workout retrieval & trend engine
+│   ├── history_tools.py          # Date-based workout retrieval & trend engine
+│   └── analytics_tools.py        # Distance splits & interval analysis (no estimation)
 ├── mcp_servers/                  # MCP & integrated external services
 │   ├── weather_service.py        # Localized weather, Heat Index & AQI
 │   ├── crossfit_knowledge.py     # Verified movements & benchmark WODs catalog
@@ -53,8 +56,9 @@ fitness-coach/
 │   └── benchmark_wods.json       # Benchmark WODs (Fran, Cindy, Murph, etc.)
 ├── config/
 │   └── settings.py               # Global settings & model configurations (loads .env)
-├── tests/                        # Comprehensive test suite (14 passing tests)
+├── tests/                        # Comprehensive test suite (50 passing tests)
 │   ├── test_crypto.py
+│   ├── test_data_analytics.py
 │   ├── test_history_and_trends.py
 │   ├── test_nutrition_recipes.py
 │   ├── test_readiness_and_planner.py
