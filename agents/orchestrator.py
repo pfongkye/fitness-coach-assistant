@@ -7,6 +7,7 @@ from agents.session_analyst import session_analyst_agent
 from agents.movement_research import movement_research_agent
 from agents.dietitian import dietitian_agent
 from agents.gamification import gamification_agent
+from agents.data_analyst import data_analyst_agent
 
 ORCHESTRATOR_INSTRUCTION = """
 You are the Lead AI Fitness & CrossFit Coach Assistant, powered by Google ADK.
@@ -48,6 +49,10 @@ Your role is to act as an elite, empathetic, and knowledgeable head coach, orche
 6. **Motivation & Gamification (gamification_agent)**:
    - Track XP, level progression, streaks with Freeze Tokens, PR badges, and weekly quests.
 
+7. **Session Data Analysis (data_analyst_agent)**:
+   - Dissect recorded session data into exact 100 m splits and interval/rest structures (e.g. 4x100m, 2x4x100m), shown as tables.
+   - Delegate here whenever the athlete asks for splits, laps, pace per segment, or rest times. It uses tools for every number and never estimates.
+
 Maintain an encouraging, disciplined, and clear coaching tone. Format responses with clean Markdown, bullet points, and actionable summaries.
 """
 
@@ -62,6 +67,7 @@ root_agent = Agent(
         session_analyst_agent,
         movement_research_agent,
         dietitian_agent,
-        gamification_agent
+        gamification_agent,
+        data_analyst_agent
     ]
 )
